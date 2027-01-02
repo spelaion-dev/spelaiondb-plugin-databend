@@ -435,6 +435,21 @@ async fn kill_on_server(session: &Session, kill: Option<&str>) {
     .await;
 }
 
+/// Waits for `work`, or `None` once the statement `seq` is cancelled. When nobody is left who can
+/// cancel (the connection was dropped), it only waits for `work`.
+async fn unless_cancelled<T>(
+    work: impl Future<Output = T>,
+    cancel: &mut watch::Receiver<u64>,
+    seq: u64,
+) -> Option<T> {
+    tokio::pin!(work);
+    let cancelled = tokio::select! {
+        done = &mut work => return Some(done),
+        asked = cancel.wait_for(|upto| *upto >= seq) => asked.is_ok(),
+    };
+    if cancelled { None } else { Some(work.await) }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute(
     session: &mut Session,
@@ -560,17 +575,7 @@ async fn execute(
         }
         let read = {
             let fetch = session.read_page(Method::GET, &path, None);
-            tokio::pin!(fetch);
-            loop {
-                tokio::select! {
-                    read = &mut fetch => break Some(read),
-                    changed = cancel.changed() => {
-                        if changed.is_ok() && *cancel.borrow() >= seq {
-                            break None;
-                        }
-                    }
-                }
-            }
+            unless_cancelled(fetch, &mut cancel, seq).await
         };
         match read {
             Some(Ok(next_page)) => page = next_page,
@@ -758,6 +763,42 @@ impl Connection for DatabendConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page that comes after 200 ms; counts how often it is asked for.
+    async fn slow_page(asked: &AtomicU64) -> u8 {
+        let mut wait = Box::pin(tokio::time::sleep(Duration::from_millis(200)));
+        std::future::poll_fn(|cx| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            wait.as_mut().poll(cx)
+        })
+        .await;
+        7
+    }
+
+    /// With nobody left who can cancel, the wait for a page rests until the page comes.
+    #[tokio::test]
+    async fn a_page_is_waited_for_at_rest_once_nobody_can_cancel() {
+        let (sender, mut cancel) = watch::channel(0u64);
+        drop(sender);
+        let asked = AtomicU64::new(0);
+        let page = unless_cancelled(slow_page(&asked), &mut cancel, 1).await;
+        assert_eq!(page, Some(7));
+        let asked = asked.load(Ordering::SeqCst);
+        assert!(asked < 10, "the page was asked for {asked} times");
+    }
+
+    /// A cancel of an earlier statement leaves this one; its own ends the wait.
+    #[tokio::test]
+    async fn only_its_own_cancel_ends_the_wait_for_a_page() {
+        let asked = AtomicU64::new(0);
+        let (sender, mut cancel) = watch::channel(0u64);
+        sender.send(1).unwrap();
+        let page = unless_cancelled(slow_page(&asked), &mut cancel, 2).await;
+        assert_eq!(page, Some(7));
+        sender.send(2).unwrap();
+        let page = unless_cancelled(std::future::pending::<u8>(), &mut cancel, 2).await;
+        assert_eq!(page, None);
+    }
 
     #[test]
     fn names_and_strings_are_quoted() {
